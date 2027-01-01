@@ -14,6 +14,8 @@ import {
 
 const MAX_ITERATIONS = 10;
 const HISTORY_TURNS = 40;
+const OUT_OF_ROUNDS =
+  "I've gone round in circles on that one and run out of steps. Give me a smaller piece of it and I'll try again.";
 
 export async function userName(): Promise<string> {
   return (
@@ -26,31 +28,36 @@ export async function userName(): Promise<string> {
 /**
  * Trim a raw history slice into something the API will accept.
  *
- * Two hazards: the window can cut through a tool_use/tool_result pair, and a
- * request that died mid-loop can leave an assistant turn whose tool calls were
- * never answered. Both are 400s. Drop from the front until we're at a genuine
- * user turn, and from the back until we're at a settled one.
+ * Every tool_use must be answered in the very next turn, and every tool_result
+ * must answer one; anything else is a 400. The window can cut through a pair,
+ * and a request that died mid-loop leaves a tool_use nobody answered. That
+ * orphan is only at the end until the user's next message lands, after which
+ * it sits mid-history and would fail every request until it aged out. So pairs
+ * are checked throughout, and a broken one is dropped whole.
  */
 export function sanitize(messages: Anthropic.MessageParam[]): Anthropic.MessageParam[] {
-  const isToolResultTurn = (m: Anthropic.MessageParam) =>
-    Array.isArray(m.content) && m.content.some((b) => b.type === "tool_result");
-  const hasToolUse = (m: Anthropic.MessageParam) =>
-    Array.isArray(m.content) && m.content.some((b) => b.type === "tool_use");
+  const toolUseIds = (m?: Anthropic.MessageParam): string[] =>
+    m?.role === "assistant" && Array.isArray(m.content)
+      ? m.content.flatMap((b) => (b.type === "tool_use" ? [b.id] : []))
+      : [];
+  const resultIds = (m?: Anthropic.MessageParam): string[] =>
+    m?.role === "user" && Array.isArray(m.content)
+      ? m.content.flatMap((b) => (b.type === "tool_result" ? [b.tool_use_id] : []))
+      : [];
+  const paired = (asked: string[], answered: string[]) =>
+    asked.length === answered.length && asked.every((id) => answered.includes(id));
 
-  let start = 0;
-  while (
-    start < messages.length &&
-    (messages[start].role !== "user" || isToolResultTurn(messages[start]))
-  ) {
-    start += 1;
-  }
+  const settled = messages.filter((m, i) => {
+    const asked = toolUseIds(m);
+    if (asked.length > 0) return paired(asked, resultIds(messages[i + 1]));
+    const answered = resultIds(m);
+    if (answered.length > 0) return paired(toolUseIds(messages[i - 1]), answered);
+    return true;
+  });
 
-  let end = messages.length;
-  while (end > start && messages[end - 1].role === "assistant" && hasToolUse(messages[end - 1])) {
-    end -= 1;
-  }
-
-  return messages.slice(start, end);
+  // History has to open on something the user actually said.
+  const start = settled.findIndex((m) => m.role === "user" && resultIds(m).length === 0);
+  return start === -1 ? [] : settled.slice(start);
 }
 
 async function loadHistory(): Promise<Anthropic.MessageParam[]> {
@@ -216,6 +223,12 @@ export async function* runWren(
         content: closing.content,
         text: textOf(closing),
       });
+    } else {
+      // Out of rounds with no final answer. Say so, or the reply just stops.
+      const text = `${spoken ? "\n\n" : ""}${OUT_OF_ROUNDS}`;
+      spoken += text;
+      yield { type: "text", delta: text };
+      await appendHistory({ role: "assistant", content: [{ type: "text", text }], text });
     }
 
     await markCheckinsDelivered(snapshot.pendingCheckinIds);

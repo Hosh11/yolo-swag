@@ -70,4 +70,19 @@ describe("runWren() abort handling", () => {
     const events = await collect(runWren("hello", { signal: new AbortController().signal }));
     expect(events).toEqual([{ type: "error", message: "overloaded" }]);
   });
+
+  it("says so when it runs out of rounds, instead of stopping mid-air", async () => {
+    stream.mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {},
+      finalMessage: async () => ({
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "loop", name: "no_such_tool", input: {} }],
+      }),
+    }));
+
+    const events = await collect(runWren("loop forever"));
+    stream.mockReset();
+    expect(events.some((e) => e.type === "text" && e.delta.includes("run out of steps"))).toBe(true);
+    expect(events.at(-1)?.type).toBe("done");
+  });
 });

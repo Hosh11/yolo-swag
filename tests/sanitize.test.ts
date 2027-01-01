@@ -40,6 +40,30 @@ describe("sanitize()", () => {
     expect(sanitize(history)).toEqual(history);
   });
 
+  it("drops an unanswered tool_use buried mid-history", () => {
+    const out = sanitize([user("hi"), toolUse, user("still there?"), assistant("yes")]);
+    expect(out).toEqual([user("hi"), user("still there?"), assistant("yes")]);
+  });
+
+  it("drops both halves when only some of the tool calls were answered", () => {
+    const two: Msg = {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "t1", name: "list_tasks", input: {} },
+        { type: "tool_use", id: "t2", name: "list_tasks", input: {} },
+      ],
+    };
+    expect(sanitize([user("go"), two, toolResult, user("next")])).toEqual([
+      user("go"),
+      user("next"),
+    ]);
+  });
+
+  it("drops a tool_result separated from its tool_use", () => {
+    const out = sanitize([user("a"), toolUse, user("b"), toolResult, assistant("c")]);
+    expect(out).toEqual([user("a"), user("b"), assistant("c")]);
+  });
+
   it("returns an empty list for an empty input", () => {
     expect(sanitize([])).toEqual([]);
   });
